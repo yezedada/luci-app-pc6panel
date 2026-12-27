@@ -1,0 +1,14 @@
+'use strict';
+'require view';
+'require rpc';
+/*PANEL_JS*/
+const pc6api={};
+for(const m of ['status','save','sync','stop','plan'])pc6api[m]=rpc.declare({object:'pc6panel',method:m,params:m==='save'?['config','confirm','ticket']:m==='plan'?['config']:[],expect:{'':{}},reject:true});
+return view.extend({
+  load:function(){return pc6api.status();},
+  render:function(data){
+    if(data.config?.version!==3)throw new Error(data.failure||'联动版后端未就绪，请检查版本并强制刷新。');
+    return mountPC6((method,c,ticket)=>method==='save'?pc6api.save(JSON.stringify(c),c.rules.filter(r=>r.enabled).map(r=>r.mac).join(','),ticket||''):method==='plan'?pc6api.plan(JSON.stringify(c)):pc6api[method](),data,false,!L.hasViewPermission());
+  },
+  handleSaveApply:null,handleSave:null,handleReset:null
+});

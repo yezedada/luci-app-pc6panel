@@ -1,0 +1,22 @@
+{
+  "luci-app-pc6panel": {
+    "description": "IPv6 访问管理",
+    "read": {
+      "ubus": {
+        "pc6panel": [
+          "status"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "pc6panel": [
+          "save",
+          "plan",
+          "sync",
+          "stop"
+        ]
+      }
+    }
+  }
+}

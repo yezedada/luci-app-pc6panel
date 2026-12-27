@@ -1,0 +1,15 @@
+{
+  "admin/network/pc6panel": {
+    "title": "IPv6 访问管理",
+    "order": 61,
+    "action": {
+      "type": "view",
+      "path": "pc6panel"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-pc6panel"
+      ]
+    }
+  }
+}

@@ -1,0 +1,322 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+
+const cfg='/etc/pc6panel.json', dir='/var/run/pc6panel', live=dir+'/live';
+const base={version:3,period:'60',primary:'',rules:[],revision:0,link:false,tpl:'1'};
+const api={status:{},sync:{},plan:{config:''},save:{config:'',confirm:'',ticket:''},stop:{}};
+
+function run(cmd) {
+    let p=fs.popen(cmd+' 2>/dev/null');
+    if (!p) return '';
+    let s=p.read('all');
+    return p.close()==0 ? trim(s || '') : '';
+}
+function load(path,def) {
+    let s=fs.readfile(path);
+    if (s==null) return def;
+    return json(s);
+}
+function atomic(path,data) {
+    let s=sprintf('%J',data);
+    if (fs.writefile(path+'.new',s)!=length(s) || !fs.chmod(path+'.new',path==live?0644:0600) || !fs.rename(path+'.new',path))
+        die('写入失败，请检查路由器剩余空间');
+}
+function ipv6(a) {
+    return type(a)=='string' && !!match(a,/^[a-fA-F0-9:]+$/) && length(iptoarr(a))==16;
+}
+function ismac(s) {
+    return !!match(s,/^[a-f0-9][02468ace](:[a-f0-9]{2}){5}$/) && s!='00:00:00:00:00:00';
+}
+function normalizeRule(data) {
+    let o={};
+    for (let k in ['mac','other','tail','proto','ports','source']) {
+        if (type(data[k])!='string' || length(data[k])>128 || match(data[k],/[\r\n]/)) die('配置字段无效');
+        o[k]=lc(trim(data[k]));
+    }
+    if(type(data.enabled)!='bool') die('配置格式有误');
+    o.enabled=data.enabled;
+    o.label=data.label ?? '';
+    if(type(o.label)!='string' || length(o.label)>96 || match(o.label,/[\r\n]/))die('设备备注过长或无效');
+    if (!ismac(o.mac)) die('请选择有效的设备 MAC');
+    if(o.other && (!o.mac || !ismac(o.other) || o.mac==o.other)) die('备用 MAC 无效或重复');
+    if(o.tail && !match(o.tail,/^[0-9a-f]{1,4}(:[0-9a-f]{1,4}){3}$/)) die('后缀需要填写最后四组十六进制数');
+    if(index(['both','tcp','udp'],o.proto)<0) die('协议无效');
+    if(o.source) {
+        let src=split(o.source,'/');
+        if(length(src)>2 || !ipv6(src[0]) || (length(src)==2 && (!match(src[1],/^[1-9][0-9]{0,2}$/) || int(src[1])>128))) die('来源应为 IPv6 地址或带前缀长度的 IPv6 网段');
+    }
+    if(o.ports) {
+        let prev=0, parts=split(o.ports,',');
+        if(length(parts)>16) die('最多支持 16 组端口');
+        for (let s in parts) {
+            let r=split(s,'-');
+            if(!match(s,/^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$/) || int(r[0])<=prev) die('端口需要从小到大排列，且不能重复');
+            prev=int(r[1] ?? r[0]);
+            if(prev>65535 || prev<int(r[0])) die('端口范围必须在 1 到 65535 内');
+        }
+    }
+    return o;
+}
+function normalize(data,legacy) {
+    if(legacy && !exists(data,'version') && type(data.mac)=='string') {
+        data={version:2,period:data.period,revision:data.revision,primary:data.mac,rules:data.mac?[data]:[]};
+    }
+    if(legacy && data.version===2){data.version=3;data.link=false;data.tpl='1';}
+    if(data.version!==3 || type(data.link)!='bool'||type(data.tpl)!='string'||!match(data.tpl,/^[1-9][0-9]{0,2}$/)||type(data.rules)!='array' || length(data.rules)>64 ||
+        type(data.revision)!='int' || data.revision<0 || index(['15','30','60','120'],data.period)<0 ||
+        type(data.primary)!='string') die('配置格式不兼容，请刷新页面后重试');
+    let o={version:3,link:data.link,tpl:data.tpl,period:data.period,revision:data.revision,primary:lc(data.primary),rules:[]};
+    if(type(data.zone ?? '')!='string') die('主域名格式无效');
+    o.zone=lc(trim(data.zone ?? ''));
+    if(o.zone) {
+        if(length(o.zone)>253 || index(o.zone,'.')<0) die('请填写完整的主域名');
+        for(let part in split(o.zone,'.'))
+            if(!match(part,/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/)) die('主域名格式无效');
+    }
+    let seen={}, domains={}, found=false;
+    for(let item in data.rules) {
+        let r=normalizeRule(item);
+        if(type(item.sub ?? '')!='string') die('子域名格式无效');
+        r.sub=lc(trim(item.sub ?? ''));
+        if(r.sub) {
+            if(!o.zone || (r.sub!='@' && length(r.sub)+1+length(o.zone)>253)) die('请填写有效的主域名');
+            if(r.sub!='@') for(let part in split(r.sub,'.'))
+                if(!match(part,/^[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?$/)) die('子域名每段须以字母或数字开头和结尾，中间可用下划线或连字符');
+            if(domains[r.sub])die('不同的设备不能重复登记同一个域名');
+            domains[r.sub]=true;
+        }
+        for(let key in [r.mac,r.other]) {
+            if(!key) continue;
+            if(seen[key]) die('主 MAC 和备用 MAC 不可跨设备重复使用');
+            seen[key]=true;
+        }
+        if(r.mac==o.primary) found=true;
+        push(o.rules,r);
+    }
+    if(length(o.rules) ? !found : o.primary!='') die('请明确选择 DDNS 默认设备');
+    return o;
+}
+function currentConfig() {return normalize(load(cfg,base),true);}
+function enabledTargets(o) {
+    let ids=[];
+    for(let r in o.rules) if(r.enabled) push(ids,r.mac);
+    return join(',',ids);
+}
+
+function lanDevice() {
+    let s=run('ubus call network.interface.lan status');
+    let d=s ? json(s).l3_device : '';
+    return (d && match(d,/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$/)) ? d : '';
+}
+function inventory(dev) {
+    let list={};
+    for(let line in split(fs.readfile('/tmp/dhcp.leases') || '', '\n')) {
+        let a=split(trim(line),/[ \t]+/), m=lc(a[1] || '');
+        if (length(a)>=4 && ismac(m))
+            list[m]={mac:m,name:a[3]=='*'?'':substr(a[3],0,80),v4:a[2],ips:[]};
+    }
+    if(dev) for (let line in split(run('ip -6 neigh show dev '+dev),'\n')) {
+        let a=split(trim(line),/[ \t]+/), i=index(a,'lladdr'), ip=lc(a[0] || ''), m=lc(a[i+1] || '');
+        if(i<1 || !ismac(m) || index(a,'router')>=0 || !ipv6(ip) || !match(ip,/^[23]/)) continue;
+        let state='';
+        for (let k in ['REACHABLE','STALE','DELAY','PROBE']) if(index(a,k)>=0) state=k;
+        if(!state) continue;
+        if(!list[m]) list[m]={mac:m,name:'',v4:'',ips:[]};
+        push(list[m].ips,{ip,state});
+    }
+    return list;
+}
+function suffix64(a) {
+    return join(':',slice(iptoarr(a),8));
+}
+// Never use a neighbor-table IP unless the link-layer identity is in this rule.
+function selectTargets(o,devices,prior) {
+    let chosen={}, used={}, waiting=[], secondary=[];
+    for(let r in o.rules) {
+        let best='', score=-1, first=[], rest=[], suffix=r.tail ? suffix64('::'+r.tail) : '';
+        for(let mac in [r.mac,r.other]) {
+            if(!mac || !devices[mac]) continue;
+            for(let item in devices[mac].ips) {
+                let a=item.ip;
+                if(item.state!='REACHABLE') {
+                    if(a==prior[r.mac]) push(first,a);
+                    else push(rest,a);
+                    continue;
+                }
+                let preferred=suffix && suffix64(a)==suffix;
+                let rank=(preferred ? 4 : 0)+(a==prior[r.mac] ? 2 : 0)+(mac==r.mac ? 1 : 0);
+                if(rank>score || (rank==score && a<best)) { best=a;score=rank; }
+            }
+        }
+        if(!best) {
+            let items=[...first,...rest];
+            if(length(items)) {
+                push(waiting,shift(items));
+                for(let a in items) push(secondary,a);
+            }
+            continue;
+        }
+        // A conflicting discovery should never merge two different access policies.
+        if(used[best]) { delete chosen[used[best]];continue; }
+        used[best]=r.mac;
+        chosen[r.mac]=best;
+    }
+    return {chosen,waiting:[...waiting,...secondary]};
+}
+function recheck(dev,waiting) {
+    // A single wait bounds the delay for the entire batch, independent of device count.
+    let n=length(waiting), off=n>64 ? int(time()/10)*64%n : 0;
+    for(let i=0;i<n && i<64;i++) {
+        let ip=waiting[(i+off)%n];
+        if(ipv6(ip)) system('(if command -v ping6 >/dev/null; then ping6 -c 1 -W 1 -I '+dev+' '+ip+'; else ping -6 -c 1 -W 1 -I '+dev+' '+ip+'; fi) </dev/null >/dev/null 2>&1 &');
+    }
+}
+
+function transaction(batch) {
+    let p=fs.popen('nft -f - 2>/dev/null','w');
+    if(!p) die('未找到 nft');
+    let size=p.write(batch);
+    if(p.close()!=0 || size!=length(batch)) die('防火墙更新失败，请检查 fw4、forward_wan 和端口范围');
+}
+function clearRules() {
+    if(run('nft list chain inet fw4 pc6panel_in'))
+        transaction('flush chain inet fw4 pc6panel_in\nflush set inet fw4 pc6panel_dst\n');
+}
+function apply(o,dev,chosen) {
+    let active=[];
+    for(let r in o.rules) if(r.enabled && chosen[r.mac]) push(active,r);
+    if(!dev || !length(active)) { clearRules(); return; }
+    let wan=run('nft list chain inet fw4 forward_wan');
+    if(!wan) die('缺少 fw4 的 forward_wan 链');
+    let batch='add chain inet fw4 pc6panel_in\nadd set inet fw4 pc6panel_dst { type ipv6_addr; flags timeout; }\n';
+    if(index(wan,'jump pc6panel_in')<0)
+        batch+='add rule inet fw4 forward_wan jump pc6panel_in comment "pc6panel"\n';
+    batch+='flush chain inet fw4 pc6panel_in\nflush set inet fw4 pc6panel_dst\n';
+    // Shared expiry guard plus an exact per-device address on every accept rule.
+    batch+='add rule inet fw4 pc6panel_in ip6 daddr != @pc6panel_dst return\n';
+    for(let r in active) {
+        let addr=chosen[r.mac];
+        batch+='add element inet fw4 pc6panel_dst { '+addr+' timeout '+(int(o.period)*3)+'s }\n';
+        for(let proto in (r.proto=='both'?['tcp','udp']:[r.proto])) {
+            batch+='add rule inet fw4 pc6panel_in oifname "'+dev+'" ip6 daddr '+addr+' ';
+            if(r.source) batch+='ip6 saddr '+r.source+' ';
+            batch+=r.ports ? proto+' dport { '+r.ports+' } ' : 'meta l4proto '+proto+' ';
+            batch+='counter accept comment "pc6panel-'+replace(r.mac,/:/g,'')+'-'+proto+'"\n';
+        }
+    }
+    transaction(batch);
+}
+function bridge(action,request) {
+    let path=dir+'/ddns-request', s='';
+    try {
+        if(request)atomic(path,request);
+        s=run('/usr/libexec/pc6-ddns '+action);
+        if(request)fs.unlink(path);
+        if(s)return json(s);
+    }catch(ignore){if(request)fs.unlink(path);}
+    return {failure:'联动程序不可用，请核对插件安装与处理器架构'};
+}
+function snapshot(o,dev,devices) {
+    let s=load(live,{}), now=time(), addrs={}, active=[];
+    if(s.revision==o.revision && s.at<=now && now<s.until) addrs=s.addrs || {};
+    if(enabledTargets(o) && length(addrs)) {
+        let e=run('nft list set inet fw4 pc6panel_dst');
+        let rules=run('nft list chain inet fw4 pc6panel_in');
+        let hook=run('nft list chain inet fw4 forward_wan');
+        if(index(hook,'jump pc6panel_in')>=0 && index(rules,'@pc6panel_dst')>=0) {
+            for(let r in o.rules) if(r.enabled && addrs[r.mac]) {
+                let a=arrtoip(iptoarr(addrs[r.mac]));
+                if(index(e,a+' ')>=0 && index(rules,'ip6 daddr '+a+' ')>=0 &&
+                   index(rules,'pc6panel-'+replace(r.mac,/:/g,'')+'-')>=0) push(active,r.mac);
+            }
+        }
+    }
+    return {config:o,ddns:bridge('info',null),devices:values(devices),dev,addrs,active,at:s.at||0,error:!dev?'无法读取 lan 接口，请检查网络设置':(s.error||'')};
+}
+function main(op) {
+    if(op=='list'){printf('%J\n',api);return;}
+    let rpc=op=='call', method=rpc ? ARGV[1] : op;
+    if(!rpc && method=='read') {
+        let s=load(live,{}), now=time(), mac=length(ARGV)>1 ? lc(ARGV[1]) : s.primary;
+        if(!mac || !ismac(mac) || !s.addrs || !s.addrs[mac] || s.at>now || now>=s.until ||
+           !ipv6(s.addrs[mac]) || length(ARGV)>2) exit(1);
+        print(s.addrs[mac],'\n');return;
+    }
+    if(!rpc && method=='check') {currentConfig();print('OK\n');return;}
+    if(fs.mkdir(dir,0755))fs.chmod(dir,0755);
+    let lock=fs.open(dir+'/lock','a');
+    if(!lock || !lock.lock('x')) die('无法锁定同步任务');
+    if(!rpc && method=='clear') {clearRules();fs.unlink(live);return;}
+    let o=currentConfig(), q=rpc ? json(fs.stdin.read('all') || '{}') : {};
+    if(method=='status') {
+        let dev=lanDevice();
+        printf('%J\n',snapshot(o,dev,inventory(dev)));return;
+    }
+    let persist=(method=='save'||method=='stop'), prev=o, req=null;
+    if(method=='save'||method=='plan') {
+        let n=normalize(json(q.config),false);
+        if(n.revision!=o.revision)die('配置已在其他页面修改，请刷新后重试');
+        if(n.link||o.link||method=='plan'){
+            req={config:n,ticket:q.ticket||''};
+            let plan=bridge('plan',req);
+            if(plan.failure)die(plan.failure);
+            if(method=='plan'){printf('%J\n',plan);return;}
+            if(!plan.ticket||q.ticket!==plan.ticket)die('DDNS-GO 或设备设置有变化，请重新核对后确认');
+        }
+        if(enabledTargets(n) && q.confirm!=enabledTargets(n))die('请确认所有放行设备');
+        o=n;
+    }
+    else if(method=='stop'){for(let r in o.rules) r.enabled=false;}
+    else if(method!='sync' && method!='tick')die('未知操作');
+    let last=load(live,{}), now=time();
+    if(method=='tick' && last.addrs && last.revision==o.revision && last.at<=now &&
+       now-last.at<(last.retry ? 10 : int(o.period)))return;
+    if(persist)o.revision++;
+    let dev=lanDevice(), devices=inventory(dev);
+    if(method=='save' && enabledTargets(o) && !dev)die('未找到 LAN 接口');
+    let pick=selectTargets(o,devices,last.addrs||{});
+    if(dev && length(pick.waiting) && method!='stop') {
+        recheck(dev,pick.waiting);
+        if(method=='tick') {
+            lock.lock('u');system('sleep 7');
+            if(!lock.lock('x'))return;
+            if(currentConfig().revision!=o.revision || load(live,{}).at!=last.at)return;
+            dev=lanDevice();devices=inventory(dev);
+            pick=selectTargets(o,devices,last.addrs||{});
+            now=time();
+        }
+    }
+    try {
+        apply(o,dev,pick.chosen);
+        if(persist)atomic(cfg,o);
+        atomic(live,{primary:o.primary,addrs:pick.chosen,at:now,until:now+int(o.period)*3,
+            revision:o.revision,retry:length(pick.waiting)>0 || !dev});
+    } catch(e) {
+        try {clearRules();}catch(ignore){}
+        fs.unlink(live);
+        atomic(live,{at:now,error:e.message});
+        die(e.message);
+    }
+    if(req){
+        let result=bridge('apply',req);
+        if(result.failure||!result.ticket){
+            let old=selectTargets(prev,devices,last.addrs||{});
+            try {
+                atomic(cfg,prev);
+                apply(prev,dev,old.chosen);
+                atomic(live,{primary:prev.primary,addrs:old.chosen,at:now,until:now+int(prev.period)*3,
+                    revision:prev.revision,retry:true});
+            }catch(ignore){
+                fs.unlink(live);clearRules();die('联动失败，恢复旧规则时出错，已尝试清空放行规则，请检查插件及备份');
+            }
+            die(result.failure||'DDNS-GO 未确认结果，请检查配置与备份');
+        }
+    }
+    if(rpc)printf('%J\n',snapshot(o,dev,devices));
+}
+try {main(ARGV[0]);}
+catch(e) {
+    if(ARGV[0]=='call') printf('%J\n',{failure:e.message||'处理失败'});
+    else {warn(e.message,'\n');exit(1);}
+}

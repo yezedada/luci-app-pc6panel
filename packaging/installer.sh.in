@@ -1,0 +1,146 @@
+#!/bin/sh
+# luci-app-pc6panel 3.1 — ARM64 / x86_64, OpenWrt 25.12 / fw4
+set -eu
+umask 022
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+app=/usr/libexec/rpcd/pc6panel
+view=/www/luci-static/resources/view/pc6panel.js
+menu=/usr/share/luci/menu.d/luci-app-pc6panel.json
+acl=/usr/share/rpcd/acl.d/luci-app-pc6panel.json
+init=/etc/init.d/pc6panel
+conf=/etc/pc6panel.json
+stamp=/usr/share/pc6panel-version
+fail(){ echo "$*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || fail '请以 root 身份运行。'
+refresh() {
+    rm -f /tmp/luci-indexcache /tmp/luci-indexcache.json
+    /etc/init.d/rpcd restart
+}
+helper=/usr/libexec/pc6-ddns
+if [ "${1:-install}" = rollback ] || [ "${1:-install}" = remove ]; then
+    if [ -e /etc/pc6-ddns-state/pending.json ] || grep -q '"Mac":' /etc/pc6-ddns-state/owned.json 2>/dev/null; then
+        fail '请先在 IPv6 访问管理关闭联动并保存，确认 DDNS-GO 已解除关联。'
+    fi
+fi
+restore() {
+    [ -f "$backup/version" ] && [ -x "$backup/app" ] || fail '未找到备份。'
+    if [ -x "$init" ]; then "$init" stop || :; fi
+    cp -p "$backup/app" "$app"
+    if [ -f "$backup/helper" ]; then cp -p "$backup/helper" "$helper"; else rm -f "$helper"; fi
+    cp -p "$backup/view" "$view"
+    cp -p "$backup/menu" "$menu"
+    cp -p "$backup/acl" "$acl"
+    cp -p "$backup/init" "$init"
+    cp -p "$backup/version" "$stamp"
+    if [ -e "$conf" ]; then mv "$conf" "$backup/after-$(date +%s).json"; fi
+    if [ -e "$backup/conf" ]; then cp -p "$backup/conf" "$conf"; fi
+    refresh
+    if [ -e "$backup/enabled" ]; then "$init" enable; "$init" start; else "$init" disable; fi
+    echo "已恢复升级前的插件和规则配置：$backup"
+}
+case "${1:-install}" in
+  rollback)
+    [ -f "$stamp" ] && [ -f /etc/pc6panel-rollback-v3 ] || fail '没有可恢复的上个版本。'
+    backup=$(cat /etc/pc6panel-rollback-v3)
+    echo "$backup" | grep -Eq '^/etc/pc6panel-before-v3\.[[:alnum:]]+$' || fail '备份路径无效。'
+    restore
+    rm -f /etc/pc6panel-rollback-v3
+    exit 0;;
+  remove)
+    [ -f "$stamp" ] || fail '未检测到本插件。'
+    "$init" stop || :
+    "$init" disable || :
+    "$app" clear
+    rm -f "$view" "$menu" "$acl" "$init" "$app" "$stamp" "$helper"
+    if [ -f "$conf" ]; then mv "$conf" "/etc/pc6panel.backup-$(date +%s).json"; fi
+    refresh
+    echo '插件已移除。同步配置已备份，请恢复原 DDNS-GO 命令。'
+    exit 0;;
+  install) ;;
+  *) fail '用法：sh pc6-ddns-install.sh [install|rollback|remove]' ;;
+esac
+for cmd in ucode nft ubus ip fw4 gzip sha256sum uname; do command -v "$cmd" >/dev/null || fail "缺少 $cmd"; done
+[ -d /www/luci-static/resources/view ] && [ -x /etc/init.d/rpcd ] || fail '需要新版 LuCI 和 rpcd。'
+nft list chain inet fw4 forward_wan >/dev/null || fail '找不到 inet fw4 forward_wan，未安装。'
+ubus call network.interface.lan status >/dev/null || fail '未发现 lan 接口，未安装。'
+if [ ! -f "$stamp" ]; then
+    [ ! -f /etc/pc6panel-rollback-v3 ] || rm -f /etc/pc6panel-rollback-v3
+    for dest in "$helper" "$view" "$menu" "$acl" "$app" "$init" "$conf"; do [ ! -e "$dest" ] || fail "同名文件已存在：$dest"; done
+    if nft list chain inet fw4 pc6panel_in 2>/dev/null | grep -q 'accept'; then fail '同名防火墙链已有规则，停止安装。'; fi
+fi
+if uci -q get firewall.pc6_dst >/dev/null || [ -e /etc/pc6.sh ]; then
+    echo '检测到旧脚本或集合。此页面不会接管旧规则，请先停用旧的放行规则和同步任务。'
+    exit 1
+fi
+if [ -f "$stamp" ] && [ "$(cat "$stamp")" != 3.0 ] && [ "$(cat "$stamp")" != 3.1 ] && [ -e "$helper" ]; then fail '联动程序路径已被占用。'; fi
+stage=$(mktemp -d /tmp/pc6-install.XXXXXX)
+cleanup(){ rm -f "$stage/helper" "$stage/pc6panel" "$stage/view" "$stage/menu" "$stage/acl" "$stage/init"; rmdir "$stage" || :; }
+trap cleanup EXIT
+case "$(uname -m)" in
+    x86_64|amd64) arch=amd64; expect=@SHA256_amd64@;;
+    aarch64|arm64) arch=arm64; expect=@SHA256_arm64@;;
+    *) fail '本安装包支持 ARM64 和 x86_64，未改动原安装。';;
+esac
+ucode -e '
+import * as fs from "fs";
+let s=fs.open(ARGV[0],"r"), l, hit=false;
+while ((l=s.read("line"))!=null && length(l)) {
+    l=trim(l);
+    if(l=="#pc6-"+ARGV[1]){hit=true;continue;}
+    if(!hit)continue;
+    if(l=="#end")break;
+    print(b64dec(l));
+}
+' "$0" "$arch" | gzip -dc >"$stage/helper" || fail '解包联动程序失败。'
+[ "$(sha256sum "$stage/helper" | cut -c 1-64)" = "$expect" ] || fail '联动程序校验失败，未安装。'
+chmod 755 "$stage/helper"
+"$stage/helper" check | grep -q '"ok":true' || fail '联动程序无法运行，未改动原安装。'
+avail=$(df -Pk /usr 2>/dev/null | awk 'END {print $4}')
+if [ -n "$avail" ] && [ "$avail" -lt 3350 ] 2>/dev/null; then fail '存储空间不足，请先释放空间。'; fi
+
+@PAYLOAD@
+chmod 755 "$stage/pc6panel" "$stage/init"
+"$stage/pc6panel" list | grep -q '"status"' || fail 'ucode 检查失败。'
+"$stage/pc6panel" check >/dev/null || fail '旧配置无效，未改动原安装。'
+if [ -f "$stamp" ]; then
+    backup=$(mktemp -d /etc/pc6panel-before-v3.XXXXXX)
+    chmod 700 "$backup"
+    cp -p "$app" "$backup/app"
+    if [ -f "$helper" ]; then cp -p "$helper" "$backup/helper"; fi
+    cp -p "$view" "$backup/view"
+    cp -p "$menu" "$backup/menu"
+    cp -p "$acl" "$backup/acl"
+    cp -p "$init" "$backup/init"
+    cp -p "$stamp" "$backup/version"
+    if [ -f "$conf" ]; then cp -p "$conf" "$backup/conf"; fi
+    "$init" enabled && touch "$backup/enabled"
+    echo "$backup" > /etc/pc6panel-rollback-v3
+    echo "原程序和配置已备份到 $backup"
+    trap 'result=$?; trap - EXIT; cleanup; if [ "$result" -ne 0 ]; then restore; fi; exit "$result"' EXIT
+    "$init" stop
+fi
+mkdir -p /usr/libexec/rpcd /usr/share/rpcd/acl.d /usr/share/luci/menu.d
+cp "$stage/helper" "$helper"
+chmod 755 "$helper"
+cp "$stage/pc6panel" "$app"
+cp "$stage/view" "$view"
+cp "$stage/menu" "$menu"
+cp "$stage/acl" "$acl"
+cp "$stage/init" "$init"
+chmod 755 "$app" "$init"
+chmod 644 "$view" "$menu" "$acl"
+echo 3.1 >"$stamp"
+refresh
+sleep 2
+ubus list pc6panel | grep -qx pc6panel || fail '无法注册插件，请查看 logread。'
+if [ -z "${backup:-}" ] || [ -e "$backup/enabled" ]; then
+    "$init" enable
+    "$init" start
+    "$app" tick
+else
+    echo '保留原有服务禁用状态。'
+fi
+ubus call pc6panel status | grep -Eq '"version"[[:space:]]*:[[:space:]]*3' || fail '插件状态检查失败。'
+echo 'DDNS 联动版 3.1 已安装。重新登录 LuCI 并强制刷新「网络 → IPv6 访问管理」。'
+
+exit 0

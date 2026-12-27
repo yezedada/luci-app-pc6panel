@@ -1,0 +1,51 @@
+const assert=require('node:assert/strict');
+module.exports=async function(page,p){
+ const mac='02:00:00:00:10:0',a=mac+'1',b=mac+'2',c=mac+'3',d=mac+'4',e=mac+'5';
+ const sel=(key,m)=>page.locator('[data-'+key+'="'+m+'"]');
+ const click=k=>p(k).click(), scope=async m=>p('scope').selectOption(m), txt=k=>p(k).textContent();
+ const sub=m=>sel('sub',m);
+ const pressed=async (k,v=true)=>assert.equal(await p(k).getAttribute('aria-pressed'),String(v));
+ const save=async()=>{await click('save');await click('confirm');await p('dialog').waitFor({state:'hidden'})};
+ const bad=async msg=>{await click('save');assert((await txt('msg')).includes(msg),await txt('msg'));assert(!await p('dialog').isVisible())};
+ assert.equal(await txt('tracked'),'2 台');assert.equal(await txt('active'),'0 台');
+ await click('toDomains');assert(await sub(a).evaluate(e=>e.matches(':focus')));
+ await sub(a).fill('desk_6');await click('save');assert((await txt('review')).includes('desk_6.example.com'));await click('cancel');
+ await sub(b).fill('DESK_6');await bad('子域名重复');assert((await txt('msg')).includes('书房电脑'));
+ await sub(b).fill('pc.v6@example');await bad('每段须以');
+ await sub(b).fill('desk_6.example.com');await bad('只填前缀');
+ await sub(b).fill('store_6');await save();assert.equal(await sub(b).inputValue(),'store_6');
+ await sub(a).fill('pc');await sub(b).fill('nas');await save();
+ console.log('UNDERLINE_UI_OK');
+ await pressed('auto');assert.equal(await page.locator('[data-copy]').count(),0);
+ await sub(b).fill('storage');await click('save');assert((await txt('review')).includes('更新配置组 nas.example.com → storage.example.com'));await click('cancel');await click('reset');
+ await click('manualDns');await click('save');assert((await txt('review')).includes('移除插件生成的组 nas.example.com'));await click('cancel');
+ await page.evaluate(()=>{Object.defineProperty(navigator,'clipboard',{value:{async writeText(t){window.copied=t;}}});});
+ for(const [m,fqdn] of [[a,'pc.example.com'],[b,'nas.example.com']]){
+   await sel('host',m).click();assert.equal(await page.evaluate(()=>window.copied),fqdn);
+   await sel('copy',m).click();assert.equal(await page.evaluate(()=>window.copied),'/usr/libexec/rpcd/pc6panel read '+m);
+ }
+ await click('auto'); await sub(b).fill('Pc');await bad('重复');await sub(b).fill('NAS');
+ await p('zone').fill('bad..net');await bad('主域名');await p('zone').fill('Family.Example.com');
+ await click('on');assert(await p('warning').isVisible());await click('tcp');await click('limited');
+ await p('ports').fill('65536');await bad('端口');
+ await p('ports').fill('3389,5900');await click('specific');await p('source').fill('2001:db8:3::/64');
+ await sel('edit',b).click();await click('udp');await p('ports').fill('8080-8100');await click('any');
+ await scope(a);await p('advanced').locator('summary').click();await p('label').fill('我的双系统');await p('other').fill(b);await bad('MAC');
+ await p('other').fill(e);assert(await sel('mac',e).isDisabled());
+ await scope('');assert(await p('mixed').isVisible());await click('sync');assert((await txt('dirty')).includes('待应用'));
+ await click('save');const rev=await txt('review');assert(rev.includes('pc.family.example.com'));assert(rev.includes('nas.family.example.com'));assert(rev.includes('3389,5900'));assert(rev.includes('8080-8100'));
+ await click('cancel');assert.equal(await txt('active'),'0 台');await save();assert.equal(await txt('active'),'2 台');
+ await scope(b);await pressed('udp');await pressed('any');assert.equal(await p('ports').inputValue(),'8080-8100');
+ await scope(a);await pressed('tcp');await pressed('specific');assert.equal(await p('ports').inputValue(),'3389,5900');
+ await p('search').fill('电视');await click('pick');assert.equal(await txt('count'),'已选 3 台');await scope(c);await pressed('off');
+ await click('clear');assert.equal(await txt('count'),'已选 2 台');await p('search').fill('');
+ await click('pick');assert.equal(await txt('count'),'已选 4 台');await click('filter');assert.equal(await page.locator('.device').count(),4);
+ await click('reset');await sel('mac',a).click();await bad('默认设备');await p('primary').selectOption(b);await click('save');assert((await txt('review')).includes('停止管理'));await click('cancel');await click('reset');
+ await click('manual');await p('mac').fill('02-00-00-00-20-06');await click('add');await pressed('off');await sub('02:00:00:00:20:06').fill('away');await save();
+ assert.equal(await txt('tracked'),'3 台');assert.equal(await txt('synced'),'2 台');assert.equal(await txt('active'),'2 台');
+ await click('stop');await click('confirm');assert.equal(await txt('tracked'),'3 台');assert.equal(await txt('active'),'0 台');await pressed('off');
+ await p('search').fill('away.family.example.com');assert.equal(await page.locator('.device').count(),1);
+ await click('clear');await save();await click('clear');await save();assert.equal(await txt('tracked'),'0 台');
+ await sel('mac',d).click();await sub(d).fill('@');await save();await sel('host',d).click();assert.equal(await page.evaluate(()=>window.copied),'family.example.com');
+ console.log('UI_INTERACTION_OK');
+}

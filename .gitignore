@@ -1,0 +1,17 @@
+/dist/
+node_modules/
+*.log
+.env*
+*.yaml
+*.yml
+*.pem
+*.key
+*.zip
+*.bak
+/bridge/bridge
+/bridge/bridge.exe
+/bridge/*.test
+pc6panel.json
+owned.json
+last.json
+pending.json
